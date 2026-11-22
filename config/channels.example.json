@@ -2,6 +2,7 @@
   "utc_offset": "+05:30",
   "feeder": {
     "clipper_output": "C:/path/to/GTA-Auto-Clipper/output",
+    "clipper_dir": "C:/path/to/GTA-Auto-Clipper",
     "feed_since": "2026-01-01T00:00",
     "lookahead_hours": 2,
     "min_score": 0,

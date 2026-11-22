@@ -11,7 +11,8 @@ live streams ──> clip.py (one per stream) ──> clipper output\ ──> cl
 ```
 
 * `clip_feeder.py` gives each clip (best score first) to the channel that has been fed the fewest clips, on that
-  channel's next free slot. Tests, non-gameplay and vetoed clips are never fed.
+  channel's next free slot. Tests, non-gameplay and vetoed clips are never fed, and neither are clips whose source
+  is not on the clipper's authorized-sources list (see below).
 * `autopost.py` uploads what is in `ready\`, schedules it for its exact time, retries only the platform that failed
   (no double posts), and writes `queue\RUNWAY.md` (how many days of posts each channel has left).
 * `scripts\install-tasks.ps1` runs both every 5 minutes, hidden. `scripts\run-live.ps1` keeps one capture alive per stream.
@@ -29,9 +30,23 @@ live streams ──> clip.py (one per stream) ──> clipper output\ ──> cl
 4. Test with nothing posted: `python -m unittest discover -s tests -p "test_*.py"` then `python clip_feeder.py --dry`
    and `python autopost.py --dry`.
 5. `powershell -ExecutionPolicy Bypass -File scripts\install-tasks.ps1`.
-6. Start a capture per live GTA stream: `scripts\run-live.ps1` (see its header). Look at a real frame first.
+6. Start a capture per live GTA stream from your authorized list (`find_streams.py --authorized-only` in the clipper):
+   `scripts\run-live.ps1` (see its header). Look at a real frame first. `clip.py` refuses unlisted streams.
 
 `PROMPT.txt` is the master prompt to paste into your AI agent (it installs this kit and the clipper for you).
+
+## Authorized sources
+
+The Sender uses the clipper's `authorized_sources.json` (its `sources.py` and list file, found next to
+`clipper_output`; set `feeder.clipper_dir` if the clipper lives elsewhere, or `GTA_AUTHORIZED_SOURCES` for the list).
+It needs a clipper version that has the authorized-sources check; without it both scripts stop.
+
+* **Feeding:** a clip is fed only if its `source_channel_id` is listed and the permission is in date. Clips made
+  before the check (no `source_channel_id`) are never fed. A clip from a source you add later is fed on the next run.
+* **Platforms:** a clip is booked only on the platforms its permission covers (e.g. YouTube-only campaigns).
+* **Right before upload:** `autopost.py` checks again. If you removed the source or its permission expired, the clip
+  is put on hold (`"hold": true` with a `hold_reason`) instead of posted. After renewing, delete those two keys to release it.
+* Videos you drop into `ready\` yourself (your own uploads) are not checked.
 
 ## Rules that save you
 

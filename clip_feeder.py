@@ -5,7 +5,9 @@ r"""Clipper output -> posting queue. Run every 5 minutes (install-tasks.ps1 sets
 
 What it does
   1. Reads finished clips (an .mp4 plus its .json) from the GTA Auto Clipper output folder.
-  2. Skips clips that are tests, not gameplay-confirmed, too old, or vetoed.
+  2. Skips clips that are tests, not gameplay-confirmed, too old, or vetoed, and clips whose source is not on
+     the clipper's authorized-sources list (or whose permission has expired). A clip only goes to the
+     platforms its source's permission covers.
   3. Gives each clip (best score first) to the channel that has been fed the FEWEST clips so far,
      so every channel gets an equal share, on that channel's next free slot of its own posting grid.
   4. Writes the title/description/caption and copies the clip to queue/<channel>/ready/ with an exact
@@ -19,7 +21,7 @@ State: queue/clip_feeder.json   Log: queue/clip_feeder.log
 import datetime as dt, glob, math, os, shutil, sys, time
 from pathlib import Path
 
-from common import Q, load_config, make_logger, read_json, tzinfo, write_json
+from common import Q, load_config, load_rights, make_logger, read_json, tzinfo, write_json
 
 DRY = "--dry" in sys.argv
 MIN_AGE = 60   # seconds: the clipper may still be writing the file
@@ -79,8 +81,8 @@ def under_cap(times, t, cap):
     return sum(1 for x in times if t - day < x <= t) < cap and sum(1 for x in times if t <= x < t + day) < cap
 
 
-def next_slot(ch, used, now, lookahead, hist):
-    """First free grid slot that is under the daily caps: returns (time, [platforms]) or None."""
+def next_slot(ch, used, now, lookahead, hist, allowed=("youtube", "instagram")):
+    """First free grid slot under the daily caps, on platforms in `allowed`: returns (time, [platforms]) or None."""
     yt = ch.get("youtube_per_hour", 2)
     ig = ch.get("instagram_per_hour", 0)
     every_ig = max(1, round(yt / ig)) if ig else 0
@@ -88,8 +90,8 @@ def next_slot(ch, used, now, lookahead, hist):
         if t.replace(tzinfo=None) in {u.replace(tzinfo=None) for u in used}:
             continue
         ig_wanted = bool(every_ig) and k % every_ig == 0
-        yt_ok = under_cap(hist["youtube"], t, ch.get("youtube_per_day", 10))
-        ig_ok = bool(ig) and under_cap(hist["instagram"], t, ch.get("instagram_per_day", 45))
+        yt_ok = "youtube" in allowed and under_cap(hist["youtube"], t, ch.get("youtube_per_day", 10))
+        ig_ok = "instagram" in allowed and bool(ig) and under_cap(hist["instagram"], t, ch.get("instagram_per_day", 45))
         plats = (["youtube"] if yt_ok else []) + (["instagram"] if ig_ok and (ig_wanted or not yt_ok) else [])
         if plats:
             return t, plats
@@ -112,6 +114,7 @@ def make_meta(cfg, clip, when, ig_ok, n):
         "hashtags": tags, "when": when.isoformat(),
         "platforms": ig_ok,
         "source": "clip_feeder", "clip": clip.get("video"), "credit": credit, "source_url": src,
+        "source_channel_id": clip.get("source_channel_id"),
     }
 
 
@@ -126,9 +129,11 @@ def main():
     min_score = fd.get("min_score", 0)
     now = dt.datetime.now(tz)
     channels = cfg["channels"]
+    rights, sources = load_rights(cfg)
     Q.mkdir(exist_ok=True)
     statef = Q / "clip_feeder.json"
     state = read_json(statef) if statef.exists() else {"fed": {}, "n": 0}
+    state.setdefault("not_authorized", {})
     lock = Q / "clip_feeder.lock"
     if not DRY:
         if lock.exists() and time.time() - lock.stat().st_mtime < 1800:
@@ -162,7 +167,19 @@ def main():
                 continue
             if c.get("test") or not c.get("gameplay_confirmed") or (c.get("score") or 0) < min_score:
                 continue
-            clips.append((c.get("score") or 0, name, c))
+            if not c.get("source_channel_id"):              # made before the authorized-sources check: never fed
+                state["fed"][name] = "no-source-id"
+                log(f"{name}: no source_channel_id (clipped before the authorized-sources check); not fed")
+                continue
+            try:
+                entry = rights.check_source(c["source_channel_id"], sources)
+            except rights.SourceNotAuthorized as e:
+                if state["not_authorized"].get(name) != str(e):   # log each new reason once, retry every run
+                    log(f"{name}: not fed: {e}")
+                    state["not_authorized"][name] = str(e)
+                continue
+            state["not_authorized"].pop(name, None)
+            clips.append((c.get("score") or 0, name, {**c, "_allowed": tuple(entry["platforms"])}))
         clips.sort(key=lambda x: -x[0])                     # best first
 
         used = {ch: taken(ch) for ch in channels}
@@ -170,7 +187,8 @@ def main():
         for score, name, c in clips:
             fed_n = {ch: sum(1 for v in state["fed"].values() if isinstance(v, str) and v.startswith(ch + "-clip-"))
                      for ch in channels}
-            options = [(s, ch) for ch in channels if (s := next_slot(channels[ch], used[ch], now, lookahead, hist[ch]))]
+            options = [(s, ch) for ch in channels
+                       if (s := next_slot(channels[ch], used[ch], now, lookahead, hist[ch], c["_allowed"]))]
             if not options:
                 continue                                     # every channel is full up to the lookahead; wait for the next run
             (when, ig_ok), chan = min(options, key=lambda o: (fed_n[o[1]], o[0][0]))   # fewest fed first = equal share

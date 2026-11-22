@@ -1,5 +1,5 @@
 """Shared helpers for clip_feeder.py and autopost.py (config, .env, time zone, log)."""
-import datetime as dt, json, os, sys
+import datetime as dt, importlib.util, json, os, sys
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +16,27 @@ def load_config():
     except json.JSONDecodeError as e:
         sys.exit(f"config/channels.json is not valid JSON ({e}). In JSON write Windows paths with forward slashes "
                  "(C:/videos/output) or doubled backslashes (C:\\\\videos\\\\output).")
+
+
+def load_rights(cfg):
+    """Load the clipper's sources.py and the authorized-sources list. Fails closed: no list module, no posting.
+
+    Returns (sources_module, {channel_id: entry}). The list file is the clipper's authorized_sources.json,
+    or the path in GTA_AUTHORIZED_SOURCES.
+    """
+    fd = cfg.get("feeder", {})
+    clipper_dir = fd.get("clipper_dir") or os.path.dirname(os.path.abspath(fd["clipper_output"]))
+    path = os.path.join(clipper_dir, "sources.py")
+    if not os.path.isfile(path):
+        sys.exit(f"{path} not found: update the GTA Auto Clipper (it needs the authorized-sources check), "
+                 "or set feeder.clipper_dir in config/channels.json to the clipper folder.")
+    spec = importlib.util.spec_from_file_location("gta_clipper_sources", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        return module, module.load_sources()
+    except ValueError as e:
+        sys.exit(f"Authorized-sources file is invalid: {e}")
 
 
 def tzinfo(cfg):
