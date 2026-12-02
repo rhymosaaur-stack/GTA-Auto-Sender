@@ -10,6 +10,11 @@ Next to  <name>.mp4  put  <name>.json  (clip_feeder.py writes it for you):
   "when" missing = the next free slot from "post_times" (default 12:00 and 00:00 local).
   "hold": true = leave it alone.  No json = title from the file name.
 
+Clips from clip_feeder.py are re-checked against the clipper's authorized-sources list right before upload:
+if the source was removed or its permission expired, the item is put on hold ("hold": true + "hold_reason")
+instead of posted, and platforms the permission does not cover are skipped. Videos you drop into ready/
+yourself (no "source": "clip_feeder") are your own uploads and are not checked.
+
 A video moves to scheduled/ only when every platform accepted it. If one platform fails, the ids that worked
 are saved in the json and only the missing platform is retried next run (no double posts).
 Keys come from .env (name in channels.json). A key is never printed. Log: queue/autopost.log
@@ -17,7 +22,7 @@ Keys come from .env (name in channels.json). A key is never printed. Log: queue/
 import argparse, datetime as dt, os, sys, time, uuid
 import requests
 
-from common import API, Q, load_config, load_env, make_logger, read_json, tzinfo, write_json
+from common import API, Q, load_config, load_env, load_rights, make_logger, read_json, tzinfo, write_json
 
 PLATS = ("youtube", "instagram")
 
@@ -134,6 +139,7 @@ def run(a, cfg, tz, log):
     except Exception as e:
         log(f"runway report failed: {e}")
     E = load_env(); bad = 0
+    rights, sources = load_rights(cfg)
     for chan, ch in cfg["channels"].items():
         if a.channel and chan != a.channel:
             continue
@@ -157,6 +163,16 @@ def run(a, cfg, tz, log):
             m = read_json(mp) if os.path.exists(mp) else default_meta(name, cfg)
             if m.get("hold"):
                 continue
+            allowed = None
+            if m.get("source") == "clip_feeder":                           # re-check the source right before upload
+                try:
+                    allowed = rights.check_source(m.get("source_channel_id"), sources)["platforms"]
+                except rights.SourceNotAuthorized as e:
+                    log(f"{chan}/{name}: HELD, source not authorized: {e}{' (dry)' if a.dry else ''}")
+                    if not a.dry:
+                        m["hold"], m["hold_reason"] = True, str(e)
+                        write_json(mp, m)
+                    continue
             w = m.get("when")
             if w == "now":
                 when = "now"
@@ -173,7 +189,10 @@ def run(a, cfg, tz, log):
             label = "NOW" if when == "now" else when.astimezone(tz).strftime("%a %d %b %H:%M")
             done = dict(m.get("posted") or {})
             only = m.get("platforms")                                      # e.g. ["youtube"]: Instagram has a ~50/day API cap
-            target = [x for x in plats if not only or x[0] in only]
+            target = [x for x in plats if (not only or x[0] in only) and (allowed is None or x[0] in allowed)]
+            if not target:
+                log(f"{chan}/{name}: no platform left that this channel has set up and the permission covers; skipped")
+                continue
             todo = [x for x in target if x[0] not in done]
             log(f"{chan}/{name}: {label} -> {[p for p, _, _ in todo]} title={m['title']!r}{' (dry)' if a.dry else ''}")
             if a.dry:
